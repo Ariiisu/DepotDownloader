@@ -4,7 +4,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
-using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -35,16 +34,6 @@ namespace DepotDownloader
         private const string DEFAULT_DOWNLOAD_DIR = "depots";
         private const string CONFIG_DIR = ".DepotDownloader";
         private static readonly string STAGING_DIR = Path.Combine(CONFIG_DIR, "staging");
-
-        private static readonly FrozenSet<EWorkshopFileType> SupportedWorkshopFileTypes = FrozenSet.ToFrozenSet(new[]
-        {
-            EWorkshopFileType.Community,
-            EWorkshopFileType.Art,
-            EWorkshopFileType.Screenshot,
-            EWorkshopFileType.Merch,
-            EWorkshopFileType.IntegratedGuide,
-            EWorkshopFileType.ControllerBinding,
-        });
 
         private sealed class DepotDownloadInfo(
             uint depotid, uint appId, ulong manifestId, string branch,
@@ -96,10 +85,14 @@ namespace DepotDownloader
 
         static bool TestIsFileIncluded(string filename)
         {
+            filename = filename.Replace('\\', '/');
+
+            // Exclude .vpk files
+            if (filename.EndsWith(".vpk", StringComparison.OrdinalIgnoreCase))
+                return false;
+
             if (!Config.UsingFileList)
                 return true;
-
-            filename = filename.Replace('\\', '/');
 
             if (Config.FilesToDownload.Contains(filename))
             {
@@ -122,15 +115,8 @@ namespace DepotDownloader
             if (steam3 == null || steam3.steamUser.SteamID == null || (steam3.Licenses == null && steam3.steamUser.SteamID.AccountType != EAccountType.AnonUser))
                 return false;
 
-            IEnumerable<uint> licenseQuery;
-            if (steam3.steamUser.SteamID.AccountType == EAccountType.AnonUser)
-            {
-                licenseQuery = [17906];
-            }
-            else
-            {
-                licenseQuery = steam3.Licenses.Select(x => x.PackageID).Distinct();
-            }
+            // Anonymous: use dedicated server subscription package
+            IEnumerable<uint> licenseQuery = [17906];
 
             await steam3.RequestPackageInfo(licenseQuery);
 
@@ -184,7 +170,6 @@ namespace DepotDownloader
             if (appId == INVALID_APP_ID)
                 return 0;
 
-
             var depots = GetSteam3AppSection(appId, EAppInfoSection.Depots);
             var branches = depots["branches"];
             var node = branches[branch];
@@ -223,14 +208,11 @@ namespace DepotDownloader
                 return INVALID_MANIFEST_ID;
 
             // Shared depots can either provide manifests, or leave you relying on their parent app.
-            // It seems that with the latter, "sharedinstall" will exist (and equals 2 in the one existance I know of).
-            // Rather than relay on the unknown sharedinstall key, just look for manifests. Test cases: 111710, 346680.
             if (depotChild["manifests"] == KeyValue.Invalid && depotChild["depotfromapp"] != KeyValue.Invalid)
             {
                 var otherAppId = depotChild["depotfromapp"].AsUnsignedInteger();
                 if (otherAppId == appId)
                 {
-                    // This shouldn't ever happen, but ya never know with Valve. Don't infinite loop.
                     Console.WriteLine("App {0}, Depot {1} has depotfromapp of {2}!",
                         appId, depotId, otherAppId);
                     return INVALID_MANIFEST_ID;
@@ -248,54 +230,13 @@ namespace DepotDownloader
 
             var node = manifests[branch]["gid"];
 
-            // Non passworded branch, found the manifest
             if (node.Value != null)
                 return ulong.Parse(node.Value);
 
-            // If we requested public branch and it had no manifest, nothing to do
             if (string.Equals(branch, DEFAULT_BRANCH, StringComparison.OrdinalIgnoreCase))
                 return INVALID_MANIFEST_ID;
 
-            // Either the branch just doesn't exist, or it has a password
-            if (string.IsNullOrEmpty(Config.BetaPassword))
-            {
-                Console.WriteLine($"Branch {branch} for depot {depotId} was not found, either it does not exist or it has a password.");
-                return INVALID_MANIFEST_ID;
-            }
-
-            if (!steam3.AppBetaPasswords.ContainsKey(branch))
-            {
-                // Submit the password to Steam now to get encryption keys
-                await steam3.CheckAppBetaPassword(appId, Config.BetaPassword);
-
-                if (!steam3.AppBetaPasswords.ContainsKey(branch))
-                {
-                    Console.WriteLine($"Error: Password was invalid for branch {branch} (or the branch does not exist)");
-                    return INVALID_MANIFEST_ID;
-                }
-            }
-
-            // Got the password, request private depot section
-            // TODO: We're probably repeating this request for every depot?
-            var privateDepotSection = await steam3.GetPrivateBetaDepotSection(appId, branch);
-
-            // Now repeat the same code to get the manifest gid from depot section
-            depotChild = privateDepotSection[depotId.ToString()];
-
-            if (depotChild == KeyValue.Invalid)
-                return INVALID_MANIFEST_ID;
-
-            manifests = depotChild["manifests"];
-
-            if (manifests.Children.Count == 0)
-                return INVALID_MANIFEST_ID;
-
-            node = manifests[branch]["gid"];
-
-            if (node.Value == null)
-                return INVALID_MANIFEST_ID;
-
-            return ulong.Parse(node.Value);
+            return INVALID_MANIFEST_ID;
         }
 
         static string GetAppName(uint appId)
@@ -307,25 +248,11 @@ namespace DepotDownloader
             return info["name"].AsString();
         }
 
-        public static bool InitializeSteam3(string username, string password)
+        public static bool InitializeSteam3()
         {
-            string loginToken = null;
+            Console.WriteLine("Using anonymous account with dedicated server subscription.");
 
-            if (username != null && Config.RememberPassword)
-            {
-                _ = AccountSettingsStore.Instance.LoginTokens.TryGetValue(username, out loginToken);
-            }
-
-            steam3 = new Steam3Session(
-                new SteamUser.LogOnDetails
-                {
-                    Username = username,
-                    Password = loginToken == null ? password : null,
-                    ShouldRememberPassword = Config.RememberPassword,
-                    AccessToken = loginToken,
-                    LoginID = Config.LoginID ?? 0x534B32, // "SK2"
-                }
-            );
+            steam3 = new Steam3Session();
 
             if (!steam3.WaitForCredentials())
             {
@@ -345,113 +272,8 @@ namespace DepotDownloader
 
             steam3.Disconnect();
         }
-        private static async Task ProcessPublishedFileAsync(uint appId, ulong publishedFileId, List<ValueTuple<string, string>> fileUrls, List<ulong> contentFileIds)
-        {
-            var details = await steam3.GetPublishedFileDetails(appId, publishedFileId);
-            var fileType = (EWorkshopFileType)details.file_type;
 
-            if (fileType == EWorkshopFileType.Collection)
-            {
-                foreach (var child in details.children)
-                {
-                    await ProcessPublishedFileAsync(appId, child.publishedfileid, fileUrls, contentFileIds);
-                }
-            }
-            else if (SupportedWorkshopFileTypes.Contains(fileType))
-            {
-                if (!string.IsNullOrEmpty(details?.file_url))
-                {
-                    fileUrls.Add((details.filename, details.file_url));
-                }
-                else if (details?.hcontent_file > 0)
-                {
-                    contentFileIds.Add(details.hcontent_file);
-                }
-                else
-                {
-                    Console.WriteLine("Unable to locate manifest ID for published file {0}", publishedFileId);
-                }
-            }
-            else
-            {
-                Console.WriteLine("Published file {0} has unsupported file type {1}. Skipping file", publishedFileId, fileType);
-            }
-        }
-
-        public static async Task DownloadPubfileAsync(uint appId, ulong publishedFileId)
-        {
-            List<ValueTuple<string, string>> fileUrls = new();
-            List<ulong> contentFileIds = new();
-
-            await ProcessPublishedFileAsync(appId, publishedFileId, fileUrls, contentFileIds);
-
-            foreach (var item in fileUrls)
-            {
-                await DownloadWebFile(appId, item.Item1, item.Item2);
-            }
-
-            if (contentFileIds.Count > 0)
-            {
-                var depotManifestIds = contentFileIds.Select(id => (appId, id)).ToList();
-                await DownloadAppAsync(appId, depotManifestIds, DEFAULT_BRANCH, null, null, null, false, true);
-            }
-        }
-
-        public static async Task DownloadUGCAsync(uint appId, ulong ugcId)
-        {
-            SteamCloud.UGCDetailsCallback details = null;
-
-            if (steam3.steamUser.SteamID.AccountType != EAccountType.AnonUser)
-            {
-                details = await steam3.GetUGCDetails(ugcId);
-            }
-            else
-            {
-                Console.WriteLine($"Unable to query UGC details for {ugcId} from an anonymous account");
-            }
-
-            if (!string.IsNullOrEmpty(details?.URL))
-            {
-                await DownloadWebFile(appId, details.FileName, details.URL);
-            }
-            else
-            {
-                await DownloadAppAsync(appId, [(appId, ugcId)], DEFAULT_BRANCH, null, null, null, false, true);
-            }
-        }
-
-        private static async Task DownloadWebFile(uint appId, string fileName, string url)
-        {
-            if (!CreateDirectories(appId, 0, out var installDir))
-            {
-                Console.WriteLine("Error: Unable to create install directories!");
-                return;
-            }
-
-            var stagingDir = Path.Combine(installDir, STAGING_DIR);
-            var fileStagingPath = Path.Combine(stagingDir, fileName);
-            var fileFinalPath = Path.Combine(installDir, fileName);
-
-            Directory.CreateDirectory(Path.GetDirectoryName(fileFinalPath));
-            Directory.CreateDirectory(Path.GetDirectoryName(fileStagingPath));
-
-            using (var file = File.OpenWrite(fileStagingPath))
-            using (var client = HttpClientFactory.CreateHttpClient())
-            {
-                Console.WriteLine("Downloading {0}", fileName);
-                var responseStream = await client.GetStreamAsync(url);
-                await responseStream.CopyToAsync(file);
-            }
-
-            if (File.Exists(fileFinalPath))
-            {
-                File.Delete(fileFinalPath);
-            }
-
-            File.Move(fileStagingPath, fileFinalPath);
-        }
-
-        public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch, string os, string arch, string language, bool lv, bool isUgc)
+        public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch)
         {
             cdnPool = new CDNClientPool(steam3, appId);
 
@@ -469,18 +291,8 @@ namespace DepotDownloader
 
             if (!await AccountHasAccess(appId, appId))
             {
-                if (steam3.steamUser.SteamID.AccountType != EAccountType.AnonUser && await steam3.RequestFreeAppLicense(appId))
-                {
-                    Console.WriteLine("Obtained FreeOnDemand license for app {0}", appId);
-
-                    // Fetch app info again in case we didn't get it fully without a license.
-                    await steam3.RequestAppInfo(appId, true);
-                }
-                else
-                {
-                    var contentName = GetAppName(appId);
-                    throw new ContentDownloaderException(string.Format("App {0} ({1}) is not available from this account.", appId, contentName));
-                }
+                var contentName = GetAppName(appId);
+                throw new ContentDownloaderException(string.Format("App {0} ({1}) is not available from this account.", appId, contentName));
             }
 
             var hasSpecificDepots = depotManifestIds.Count > 0;
@@ -488,91 +300,40 @@ namespace DepotDownloader
             var depotIdsExpected = depotManifestIds.Select(x => x.depotId).ToList();
             var depots = GetSteam3AppSection(appId, EAppInfoSection.Depots);
 
-            if (isUgc)
-            {
-                var workshopDepot = depots["workshopdepot"].AsUnsignedInteger();
-                if (workshopDepot != 0 && !depotIdsExpected.Contains(workshopDepot))
-                {
-                    depotIdsExpected.Add(workshopDepot);
-                    depotManifestIds = depotManifestIds.Select(pair => (workshopDepot, pair.manifestId)).ToList();
-                }
+            Console.WriteLine("Using app branch: '{0}'.", branch);
 
-                depotIdsFound.AddRange(depotIdsExpected);
-            }
-            else
+            if (depots != null)
             {
-                Console.WriteLine("Using app branch: '{0}'.", branch);
-
-                if (depots != null)
+                foreach (var depotSection in depots.Children)
                 {
-                    foreach (var depotSection in depots.Children)
+                    var id = INVALID_DEPOT_ID;
+                    if (depotSection.Children.Count == 0)
+                        continue;
+
+                    if (!uint.TryParse(depotSection.Name, out id))
+                        continue;
+
+                    if (hasSpecificDepots && !depotIdsExpected.Contains(id))
+                        continue;
+
+                    if (!hasSpecificDepots)
                     {
-                        var id = INVALID_DEPOT_ID;
-                        if (depotSection.Children.Count == 0)
-                            continue;
-
-                        if (!uint.TryParse(depotSection.Name, out id))
-                            continue;
-
-                        if (hasSpecificDepots && !depotIdsExpected.Contains(id))
-                            continue;
-
-                        if (!hasSpecificDepots)
-                        {
-                            var depotConfig = depotSection["config"];
-                            if (depotConfig != KeyValue.Invalid)
-                            {
-                                if (!Config.DownloadAllPlatforms &&
-                                    depotConfig["oslist"] != KeyValue.Invalid &&
-                                    !string.IsNullOrWhiteSpace(depotConfig["oslist"].Value))
-                                {
-                                    var oslist = depotConfig["oslist"].Value.Split(',');
-                                    if (Array.IndexOf(oslist, os ?? Util.GetSteamOS()) == -1)
-                                        continue;
-                                }
-
-                                if (!Config.DownloadAllArchs &&
-                                    depotConfig["osarch"] != KeyValue.Invalid &&
-                                    !string.IsNullOrWhiteSpace(depotConfig["osarch"].Value))
-                                {
-                                    var depotArch = depotConfig["osarch"].Value;
-                                    if (depotArch != (arch ?? Util.GetSteamArch()))
-                                        continue;
-                                }
-
-                                if (!Config.DownloadAllLanguages &&
-                                    depotConfig["language"] != KeyValue.Invalid &&
-                                    !string.IsNullOrWhiteSpace(depotConfig["language"].Value))
-                                {
-                                    var depotLang = depotConfig["language"].Value;
-                                    if (depotLang != (language ?? "english"))
-                                        continue;
-                                }
-
-                                if (!lv &&
-                                    depotConfig["lowviolence"] != KeyValue.Invalid &&
-                                    depotConfig["lowviolence"].AsBoolean())
-                                    continue;
-                            }
-                        }
-
-                        depotIdsFound.Add(id);
-
-                        if (!hasSpecificDepots)
-                            depotManifestIds.Add((id, INVALID_MANIFEST_ID));
+                        depotManifestIds.Add((id, INVALID_MANIFEST_ID));
                     }
-                }
 
-                if (depotManifestIds.Count == 0 && !hasSpecificDepots)
-                {
-                    throw new ContentDownloaderException(string.Format("Couldn't find any depots to download for app {0}", appId));
+                    depotIdsFound.Add(id);
                 }
+            }
 
-                if (depotIdsFound.Count < depotIdsExpected.Count)
-                {
-                    var remainingDepotIds = depotIdsExpected.Except(depotIdsFound);
-                    throw new ContentDownloaderException(string.Format("Depot {0} not listed for app {1}", string.Join(", ", remainingDepotIds), appId));
-                }
+            if (depotManifestIds.Count == 0 && !hasSpecificDepots)
+            {
+                throw new ContentDownloaderException(string.Format("Couldn't find any depots to download for app {0}", appId));
+            }
+
+            if (depotIdsFound.Count < depotIdsExpected.Count)
+            {
+                var remainingDepotIds = depotIdsExpected.Except(depotIdsFound);
+                throw new ContentDownloaderException(string.Format("Depot {0} not listed for app {1}", string.Join(", ", remainingDepotIds), appId));
             }
 
             var infos = new List<DepotDownloadInfo>();
@@ -630,6 +391,8 @@ namespace DepotDownloader
                 }
             }
 
+            Console.WriteLine("Depot {0} manifest: {1}", depotId, manifestId);
+
             await steam3.RequestDepotKey(depotId, appId);
             if (!steam3.DepotKeys.TryGetValue(depotId, out var depotKey))
             {
@@ -645,7 +408,7 @@ namespace DepotDownloader
                 return null;
             }
 
-            // For depots that are proxied through depotfromapp, we still need to resolve the proxy app id, unless the app is freetodownload
+            // For depots that are proxied through depotfromapp, we still need to resolve the proxy app id
             var containingAppId = appId;
             var proxyAppId = GetSteam3DepotProxyAppId(depotId, appId);
             if (proxyAppId != INVALID_APP_ID)
@@ -710,7 +473,6 @@ namespace DepotDownloader
             var depotsToDownload = new List<DepotFilesData>(depots.Count);
             var allFileNamesAllDepots = new HashSet<string>();
 
-            // First, fetch all the manifests for each depot (including previous manifests) and perform the initial setup
             foreach (var depot in depots)
             {
                 var depotFileData = await ProcessDepotManifestAndFiles(cts, depot, downloadCounter);
@@ -724,17 +486,13 @@ namespace DepotDownloader
                 cts.Token.ThrowIfCancellationRequested();
             }
 
-            // If we're about to write all the files to the same directory, we will need to first de-duplicate any files by path
-            // This is in last-depot-wins order, from Steam or the list of depots supplied by the user
             if (!string.IsNullOrWhiteSpace(Config.InstallDirectory) && depotsToDownload.Count > 0)
             {
                 var claimedFileNames = new HashSet<string>();
 
                 for (var i = depotsToDownload.Count - 1; i >= 0; i--)
                 {
-                    // For each depot, remove all files from the list that have been claimed by a later depot
                     depotsToDownload[i].filteredFiles.RemoveAll(file => claimedFileNames.Contains(file.FileName));
-
                     claimedFileNames.UnionWith(depotsToDownload[i].allFileNames);
                 }
             }
@@ -769,7 +527,6 @@ namespace DepotDownloader
 
             if (lastManifestId != INVALID_MANIFEST_ID)
             {
-                // We only have to show this warning if the old manifest ID was different
                 var badHashWarning = (lastManifestId != depot.ManifestId);
                 oldManifest = Util.LoadManifestFromFile(configDir, depot.DepotId, lastManifestId, badHashWarning);
             }
@@ -813,8 +570,6 @@ namespace DepotDownloader
 
                             var now = DateTime.Now;
 
-                            // In order to download this manifest, we need the current manifest request code
-                            // The manifest request code is only valid for a specific period in time
                             if (manifestRequestCode == 0 || now >= manifestRequestCodeExpiration)
                             {
                                 manifestRequestCode = await steam3.GetDepotManifestRequestCodeAsync(
@@ -822,10 +577,8 @@ namespace DepotDownloader
                                     depot.AppId,
                                     depot.ManifestId,
                                     depot.Branch);
-                                // This code will hopefully be valid for one period following the issuing period
                                 manifestRequestCodeExpiration = now.Add(TimeSpan.FromMinutes(5));
 
-                                // If we could not get the manifest code, this is a fatal error
                                 if (manifestRequestCode == 0)
                                 {
                                     cts.Cancel();
@@ -854,7 +607,6 @@ namespace DepotDownloader
                         }
                         catch (SteamKitWebRequestException e)
                         {
-                            // If the CDN returned 403, attempt to get a cdn auth if we didn't yet
                             if (e.StatusCode == HttpStatusCode.Forbidden && !steam3.CDNAuthTokens.ContainsKey((depot.DepotId, connection.Host)))
                             {
                                 await steam3.RequestCDNAuthToken(depot.AppId, depot.DepotId, connection);
@@ -897,7 +649,6 @@ namespace DepotDownloader
                         cts.Cancel();
                     }
 
-                    // Throw the cancellation exception if requested so that this task is marked failed
                     cts.Token.ThrowIfCancellationRequested();
 
                     Util.SaveManifestToFile(configDir, newManifest);
@@ -917,7 +668,6 @@ namespace DepotDownloader
             var filesAfterExclusions = newManifest.Files.AsParallel().Where(f => TestIsFileIncluded(f.FileName)).ToList();
             var allFileNames = new HashSet<string>(filesAfterExclusions.Count);
 
-            // Pre-process
             filesAfterExclusions.ForEach(file =>
             {
                 allFileNames.Add(file.FileName);
@@ -932,7 +682,6 @@ namespace DepotDownloader
                 }
                 else
                 {
-                    // Some manifests don't explicitly include all necessary directories
                     Directory.CreateDirectory(Path.GetDirectoryName(fileFinalPath));
                     Directory.CreateDirectory(Path.GetDirectoryName(fileStagingPath));
 
@@ -989,15 +738,12 @@ namespace DepotDownloader
             {
                 var previousFilteredFiles = depotFilesData.previousManifest.Files.AsParallel().Where(f => TestIsFileIncluded(f.FileName)).Select(f => f.FileName).ToHashSet();
 
-                // Check if we are writing to a single output directory. If not, each depot folder is managed independently
                 if (string.IsNullOrWhiteSpace(Config.InstallDirectory))
                 {
-                    // Of the list of files in the previous manifest, remove any file names that exist in the current set of all file names
                     previousFilteredFiles.ExceptWith(depotFilesData.allFileNames);
                 }
                 else
                 {
-                    // Of the list of files in the previous manifest, remove any file names that exist in the current set of all file names across all depots being downloaded
                     previousFilteredFiles.ExceptWith(allFileNamesAllDepots);
                 }
 
@@ -1041,7 +787,6 @@ namespace DepotDownloader
             var fileFinalPath = Path.Combine(depot.InstallDir, file.FileName);
             var fileStagingPath = Path.Combine(stagingDir, file.FileName);
 
-            // This may still exist if the previous run exited before cleanup
             if (File.Exists(fileStagingPath))
             {
                 File.Delete(fileStagingPath);
@@ -1054,7 +799,6 @@ namespace DepotDownloader
             {
                 Console.WriteLine("Pre-allocating {0}", fileFinalPath);
 
-                // create new file. need all chunks
                 using var fs = File.Create(fileFinalPath);
                 try
                 {
@@ -1069,7 +813,6 @@ namespace DepotDownloader
             }
             else
             {
-                // open existing
                 if (oldManifestFile != null)
                 {
                     neededChunks = [];
@@ -1077,7 +820,6 @@ namespace DepotDownloader
                     var hashMatches = oldManifestFile.FileHash.SequenceEqual(file.FileHash);
                     if (Config.VerifyAll || !hashMatches)
                     {
-                        // we have a version of this file, but it doesn't fully match what we want
                         if (Config.VerifyAll)
                         {
                             Console.WriteLine("Validating {0}", fileFinalPath);
@@ -1154,8 +896,6 @@ namespace DepotDownloader
                 }
                 else
                 {
-                    // No old manifest or file not in old manifest. We must validate.
-
                     using var fs = File.Open(fileFinalPath, FileMode.Open);
                     if ((ulong)fi.Length != file.TotalSize)
                     {
@@ -1282,8 +1022,6 @@ namespace DepotDownloader
                     }
                     catch (SteamKitWebRequestException e)
                     {
-                        // If the CDN returned 403, attempt to get a cdn auth if we didn't yet,
-                        // if auth task already exists, make sure it didn't complete yet, so that it gets awaited above
                         if (e.StatusCode == HttpStatusCode.Forbidden &&
                             (!steam3.CDNAuthTokens.TryGetValue((depot.DepotId, connection.Host), out var authTokenCallbackPromise) || !authTokenCallbackPromise.Task.IsCompleted))
                         {
@@ -1321,7 +1059,6 @@ namespace DepotDownloader
                     cts.Cancel();
                 }
 
-                // Throw the cancellation exception if requested so that this task is marked failed
                 cts.Token.ThrowIfCancellationRequested();
 
                 try
@@ -1390,8 +1127,6 @@ namespace DepotDownloader
             public int GetHashCode(byte[] obj)
             {
                 ArgumentNullException.ThrowIfNull(obj);
-
-                // ChunkID is SHA-1, so we can just use the first 4 bytes
                 return BitConverter.ToInt32(obj, 0);
             }
         }

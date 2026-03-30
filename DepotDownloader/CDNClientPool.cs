@@ -41,13 +41,8 @@ namespace DepotDownloader
                     var isEligibleForApp = server.AllowedAppIds.Length == 0 || server.AllowedAppIds.Contains(appId);
                     return isEligibleForApp && (server.Type == "SteamCache" || server.Type == "CDN");
                 })
-                .Select(server =>
-                {
-                    AccountSettingsStore.Instance.ContentServerPenalty.TryGetValue(server.Host, out var penalty);
-
-                    return (server, penalty);
-                })
-                .OrderBy(pair => pair.penalty).ThenBy(pair => pair.server.WeightedLoad);
+                .OrderBy(server => server.WeightedLoad)
+                .Select(server => (server, penalty: 0));
 
             foreach (var (server, weight) in weightedCdnServers)
             {

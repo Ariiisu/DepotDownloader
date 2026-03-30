@@ -8,11 +8,8 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using QRCoder;
 using SteamKit2;
-using SteamKit2.Authentication;
 using SteamKit2.CDN;
-using SteamKit2.Internal;
 
 namespace DepotDownloader
 {
@@ -32,36 +29,25 @@ namespace DepotDownloader
         public ConcurrentDictionary<(uint, string), TaskCompletionSource<SteamContent.CDNAuthToken>> CDNAuthTokens { get; } = [];
         public Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> AppInfo { get; } = [];
         public Dictionary<uint, SteamApps.PICSProductInfoCallback.PICSProductInfo> PackageInfo { get; } = [];
-        public Dictionary<string, byte[]> AppBetaPasswords { get; } = [];
 
         public SteamClient steamClient;
         public SteamUser steamUser;
         public SteamContent steamContent;
         readonly SteamApps steamApps;
-        readonly SteamCloud steamCloud;
-        readonly PublishedFile steamPublishedFile;
 
         readonly CallbackManager callbacks;
 
-        readonly bool authenticatedUser;
         bool bConnecting;
         bool bAborted;
         bool bExpectingDisconnectRemote;
         bool bDidDisconnect;
         bool bIsConnectionRecovery;
         int connectionBackoff;
-        int seq; // more hack fixes
-        AuthSession authSession;
+        int seq;
         readonly CancellationTokenSource abortedToken = new();
 
-        // input
-        readonly SteamUser.LogOnDetails logonDetails;
-
-        public Steam3Session(SteamUser.LogOnDetails details)
+        public Steam3Session()
         {
-            this.logonDetails = details;
-            this.authenticatedUser = details.Username != null || ContentDownloader.Config.UseQrCode;
-
             var clientConfiguration = SteamConfiguration.Create(config =>
                 config
                     .WithHttpClientFactory(static purpose => HttpClientFactory.CreateHttpClient())
@@ -71,9 +57,6 @@ namespace DepotDownloader
 
             this.steamUser = this.steamClient.GetHandler<SteamUser>();
             this.steamApps = this.steamClient.GetHandler<SteamApps>();
-            this.steamCloud = this.steamClient.GetHandler<SteamCloud>();
-            var steamUnifiedMessages = this.steamClient.GetHandler<SteamUnifiedMessages>();
-            this.steamPublishedFile = steamUnifiedMessages.CreateService<PublishedFile>();
             this.steamContent = this.steamClient.GetHandler<SteamContent>();
 
             this.callbacks = new CallbackManager(this.steamClient);
@@ -222,21 +205,6 @@ namespace DepotDownloader
             }
         }
 
-        public async Task<bool> RequestFreeAppLicense(uint appId)
-        {
-            try
-            {
-                var resultInfo = await steamApps.RequestFreeLicense(appId);
-
-                return resultInfo.GrantedApps.Contains(appId);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Failed to request FreeOnDemand license for app {appId}: {ex.Message}");
-                return false;
-            }
-        }
-
         public async Task RequestDepotKey(uint depotId, uint appid = 0)
         {
             if (DepotKeys.ContainsKey(depotId) || bAborted)
@@ -254,7 +222,6 @@ namespace DepotDownloader
             DepotKeys[depotKey.DepotID] = depotKey.DepotKey;
         }
 
-
         public async Task<ulong> GetDepotManifestRequestCodeAsync(uint depotId, uint appId, ulong manifestId, string branch)
         {
             if (bAborted)
@@ -265,11 +232,6 @@ namespace DepotDownloader
             if (requestCode == 0)
             {
                 Console.WriteLine($"No manifest request code was returned for depot {depotId} from app {appId}, manifest {manifestId}");
-
-                if (!authenticatedUser)
-                {
-                    Console.WriteLine("Suggestion: Try logging in with -username as old manifests may not be available for anonymous accounts.");
-                }
             }
             else
             {
@@ -303,70 +265,6 @@ namespace DepotDownloader
             completion.TrySetResult(cdnAuth);
         }
 
-        public async Task CheckAppBetaPassword(uint appid, string password)
-        {
-            var appPassword = await steamApps.CheckAppBetaPassword(appid, password);
-
-            Console.WriteLine("Retrieved {0} beta keys with result: {1}", appPassword.BetaPasswords.Count, appPassword.Result);
-
-            foreach (var entry in appPassword.BetaPasswords)
-            {
-                AppBetaPasswords[entry.Key] = entry.Value;
-            }
-        }
-
-        public async Task<KeyValue> GetPrivateBetaDepotSection(uint appid, string branch)
-        {
-            if (!AppBetaPasswords.TryGetValue(branch, out var branchPassword)) // Should be filled by CheckAppBetaPassword
-            {
-                return new KeyValue();
-            }
-
-            AppTokens.TryGetValue(appid, out var accessToken); // Should be filled by RequestAppInfo
-
-            var privateBeta = await steamApps.PICSGetPrivateBeta(appid, accessToken, branch, branchPassword);
-
-            Console.WriteLine($"Retrieved private beta depot section for {appid} with result: {privateBeta.Result}");
-
-            return privateBeta.DepotSection;
-        }
-
-        public async Task<PublishedFileDetails> GetPublishedFileDetails(uint appId, PublishedFileID pubFile)
-        {
-            var pubFileRequest = new CPublishedFile_GetDetails_Request
-            {
-                appid = appId,
-                includechildren = true,
-            };
-            pubFileRequest.publishedfileids.Add(pubFile);
-
-            var details = await steamPublishedFile.GetDetails(pubFileRequest);
-
-            if (details.Result == EResult.OK)
-            {
-                return details.Body.publishedfiledetails.FirstOrDefault();
-            }
-
-            throw new Exception($"EResult {(int)details.Result} ({details.Result}) while retrieving file details for pubfile {pubFile}.");
-        }
-
-
-        public async Task<SteamCloud.UGCDetailsCallback> GetUGCDetails(UGCHandle ugcHandle)
-        {
-            var callback = await steamCloud.RequestUGCDetails(ugcHandle);
-
-            if (callback.Result == EResult.OK)
-            {
-                return callback;
-            }
-            else if (callback.Result == EResult.FileNotFound)
-            {
-                return null;
-            }
-
-            throw new Exception($"EResult {(int)callback.Result} ({callback.Result}) while retrieving UGC details for {ugcHandle}.");
-        }
-
         private void ResetConnectionFlags()
         {
             bExpectingDisconnectRemote = false;
@@ -379,7 +277,6 @@ namespace DepotDownloader
             bAborted = false;
             bConnecting = true;
             connectionBackoff = 0;
-            authSession = null;
 
             ResetConnectionFlags();
             this.steamClient.Connect();
@@ -418,137 +315,14 @@ namespace DepotDownloader
             steamClient.Disconnect();
         }
 
-        private async void ConnectedCallback(SteamClient.ConnectedCallback connected)
+        private void ConnectedCallback(SteamClient.ConnectedCallback connected)
         {
             Console.WriteLine(" Done!");
             bConnecting = false;
-
-            // Update our tracking so that we don't time out, even if we need to reconnect multiple times,
-            // e.g. if the authentication phase takes a while and therefore multiple connections.
             connectionBackoff = 0;
 
-            if (!authenticatedUser)
-            {
-                Console.Write("Logging anonymously into Steam3...");
-                steamUser.LogOnAnonymous();
-            }
-            else
-            {
-                if (logonDetails.Username != null)
-                {
-                    Console.WriteLine("Logging '{0}' into Steam3...", logonDetails.Username);
-                }
-
-                if (authSession is null)
-                {
-                    if (logonDetails.Username != null && logonDetails.Password != null && logonDetails.AccessToken is null)
-                    {
-                        try
-                        {
-                            _ = AccountSettingsStore.Instance.GuardData.TryGetValue(logonDetails.Username, out var guarddata);
-                            authSession = await steamClient.Authentication.BeginAuthSessionViaCredentialsAsync(new AuthSessionDetails
-                            {
-                                DeviceFriendlyName = nameof(DepotDownloader),
-                                Username = logonDetails.Username,
-                                Password = logonDetails.Password,
-                                IsPersistentSession = ContentDownloader.Config.RememberPassword,
-                                GuardData = guarddata,
-                                Authenticator = new ConsoleAuthenticator(),
-                            });
-                        }
-                        catch (TaskCanceledException)
-                        {
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
-                            Abort(false);
-                            return;
-                        }
-                    }
-                    else if (logonDetails.AccessToken is null && ContentDownloader.Config.UseQrCode)
-                    {
-                        Console.WriteLine("Logging in with QR code...");
-
-                        try
-                        {
-                            var session = await steamClient.Authentication.BeginAuthSessionViaQRAsync(new AuthSessionDetails
-                            {
-                                DeviceFriendlyName = nameof(DepotDownloader),
-                                IsPersistentSession = ContentDownloader.Config.RememberPassword,
-                            });
-
-                            authSession = session;
-
-                            // Steam will periodically refresh the challenge url, so we need a new QR code.
-                            session.ChallengeURLChanged = () =>
-                            {
-                                Console.WriteLine();
-                                Console.WriteLine("The QR code has changed:");
-
-                                DisplayQrCode(session.ChallengeURL);
-                            };
-
-                            // Draw initial QR code immediately
-                            DisplayQrCode(session.ChallengeURL);
-                        }
-                        catch (TaskCanceledException)
-                        {
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
-                            Abort(false);
-                            return;
-                        }
-                    }
-                }
-
-                if (authSession != null)
-                {
-                    try
-                    {
-                        var result = await authSession.PollingWaitForResultAsync();
-
-                        logonDetails.Username = result.AccountName;
-                        logonDetails.Password = null;
-                        logonDetails.AccessToken = result.RefreshToken;
-
-                        if (result.NewGuardData != null)
-                        {
-                            AccountSettingsStore.Instance.GuardData[result.AccountName] = result.NewGuardData;
-
-                            if (ContentDownloader.Config.UseQrCode)
-                            {
-                                Console.WriteLine($"Success! Next time you can login with -username {result.AccountName} -remember-password instead of -qr.");
-                            }
-                        }
-                        else
-                        {
-                            AccountSettingsStore.Instance.GuardData.Remove(result.AccountName);
-                        }
-
-                        AccountSettingsStore.Instance.LoginTokens[result.AccountName] = result.RefreshToken;
-                        AccountSettingsStore.Save();
-                    }
-                    catch (TaskCanceledException)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
-                        Abort(false);
-                        return;
-                    }
-
-                    authSession = null;
-                }
-
-                steamUser.LogOn(logonDetails);
-            }
+            Console.Write("Logging anonymously into Steam3...");
+            steamUser.LogOnAnonymous();
         }
 
         private void DisconnectedCallback(SteamClient.DisconnectedCallback disconnected)
@@ -557,12 +331,9 @@ namespace DepotDownloader
 
             DebugLog.WriteLine(nameof(Steam3Session), $"Disconnected: bIsConnectionRecovery = {bIsConnectionRecovery}, UserInitiated = {disconnected.UserInitiated}, bExpectingDisconnectRemote = {bExpectingDisconnectRemote}");
 
-            // When recovering the connection, we want to reconnect even if the remote disconnects us
             if (!bIsConnectionRecovery && (disconnected.UserInitiated || bExpectingDisconnectRemote))
             {
                 Console.WriteLine("Disconnected from Steam");
-
-                // Any operations outstanding need to be aborted
                 bAborted = true;
             }
             else if (connectionBackoff >= 10)
@@ -585,7 +356,6 @@ namespace DepotDownloader
 
                 Thread.Sleep(1000 * connectionBackoff);
 
-                // Any connection related flags need to be reset here to match the state after Connect
                 ResetConnectionFlags();
                 steamClient.Connect();
             }
@@ -593,64 +363,10 @@ namespace DepotDownloader
 
         private void LogOnCallback(SteamUser.LoggedOnCallback loggedOn)
         {
-            var isSteamGuard = loggedOn.Result == EResult.AccountLogonDenied;
-            var is2FA = loggedOn.Result == EResult.AccountLoginDeniedNeedTwoFactor;
-            var isAccessToken = ContentDownloader.Config.RememberPassword && logonDetails.AccessToken != null &&
-                loggedOn.Result is EResult.InvalidPassword
-                or EResult.InvalidSignature
-                or EResult.AccessDenied
-                or EResult.Expired
-                or EResult.Revoked;
-
-            if (isSteamGuard || is2FA || isAccessToken)
-            {
-                bExpectingDisconnectRemote = true;
-                Abort(false);
-
-                if (!isAccessToken)
-                {
-                    Console.WriteLine("This account is protected by Steam Guard.");
-                }
-
-                if (is2FA)
-                {
-                    do
-                    {
-                        Console.Write("Please enter your 2 factor auth code from your authenticator app: ");
-                        logonDetails.TwoFactorCode = Console.ReadLine();
-                    } while (string.Empty == logonDetails.TwoFactorCode);
-                }
-                else if (isAccessToken)
-                {
-                    AccountSettingsStore.Instance.LoginTokens.Remove(logonDetails.Username);
-                    AccountSettingsStore.Save();
-
-                    // TODO: Handle gracefully by falling back to password prompt?
-                    Console.WriteLine($"Access token was rejected ({loggedOn.Result}).");
-                    Abort(false);
-                    return;
-                }
-                else
-                {
-                    do
-                    {
-                        Console.Write("Please enter the authentication code sent to your email address: ");
-                        logonDetails.AuthCode = Console.ReadLine();
-                    } while (string.Empty == logonDetails.AuthCode);
-                }
-
-                Console.Write("Retrying Steam3 connection...");
-                Connect();
-
-                return;
-            }
-
             if (loggedOn.Result == EResult.TryAnotherCM)
             {
                 Console.Write("Retrying Steam3 connection (TryAnotherCM)...");
-
                 Reconnect();
-
                 return;
             }
 
@@ -658,7 +374,6 @@ namespace DepotDownloader
             {
                 Console.WriteLine("Unable to login to Steam3: {0}", loggedOn.Result);
                 Abort(false);
-
                 return;
             }
 
@@ -666,7 +381,6 @@ namespace DepotDownloader
             {
                 Console.WriteLine("Unable to login to Steam3: {0}", loggedOn.Result);
                 Abort();
-
                 return;
             }
 
@@ -688,7 +402,6 @@ namespace DepotDownloader
             {
                 Console.WriteLine("Unable to get license list: {0} ", licenseList.Result);
                 Abort();
-
                 return;
             }
 
@@ -701,22 +414,6 @@ namespace DepotDownloader
                 {
                     PackageTokens.TryAdd(license.PackageID, license.AccessToken);
                 }
-            }
-        }
-
-        private static void DisplayQrCode(string challengeUrl)
-        {
-            // Encode the link as a QR code
-            using var qrGenerator = new QRCodeGenerator();
-            var qrCodeData = qrGenerator.CreateQrCode(challengeUrl, QRCodeGenerator.ECCLevel.L);
-            using var qrCode = new AsciiQRCode(qrCodeData);
-            var qrCodeAsAsciiArt = qrCode.GetLineByLineGraphic(1, drawQuietZones: true);
-
-            Console.WriteLine("Use the Steam Mobile App to sign in with this QR code:");
-
-            foreach (var line in qrCodeAsAsciiArt)
-            {
-                Console.WriteLine(line);
             }
         }
     }
